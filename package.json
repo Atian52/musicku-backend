@@ -1,0 +1,10 @@
+{
+  "name": "musicku-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {},
+  "dependencies": {
+    "@distube/ytdl-core": "^4.16.12"
+  }
+}
