@@ -83,6 +83,17 @@ function scoreVideo(item, details, index, queryLower = '') {
     score += 0.9;
   }
 
+  // Dorong kecocokan penuh kata kunci kueri pada judul/artis
+  if (queryLower) {
+    const tokens = queryLower.split(/\s+/).filter((t) => t.length >= 2);
+    if (tokens.length > 0) {
+      const hay = `${title} ${channel}`.toLowerCase();
+      if (tokens.every((t) => hay.includes(t))) {
+        score += 2.0;
+      }
+    }
+  }
+
   // Dorong rilisan resmi artis/label
   if (OFFICIAL_CHANNEL_REGEX.test(channel)) score += 1.8;
   if (OFFICIAL_TITLE_REGEX.test(title)) score += 1.4;

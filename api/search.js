@@ -43,7 +43,6 @@ export default async function handler(req, res) {
     url.searchParams.set('type', 'video');
     url.searchParams.set('videoCategoryId', '10'); // Music category
     url.searchParams.set('videoEmbeddable', 'true');
-    url.searchParams.set('regionCode', 'ID');
     url.searchParams.set('maxResults', String(RESULT_LIMIT));
     url.searchParams.set('key', YOUTUBE_KEY);
 
