@@ -1,18 +1,15 @@
 import { getCached, setCached } from './_cache.js';
+import {
+  extractVideoId,
+  fetchVideoDetailsMap,
+  rankTrendingItems,
+  setCdnCache,
+} from './_ranking.js';
 
 const YOUTUBE_KEY = process.env.YOUTUBE_API_KEY;
 
-const RESULT_LIMIT = 20;
+const RESULT_LIMIT = 25;
 const CACHE_SECONDS = 6 * 60 * 60; // 6 jam
-
-// Cache juga di CDN Vercel (dibagi ke semua instance server), jadi pencarian
-// yang sama dari pengguna mana pun tidak memakan kuota YouTube lagi.
-function setCdnCache(res) {
-  res.setHeader(
-    'Cache-Control',
-    `public, s-maxage=${CACHE_SECONDS}, stale-while-revalidate=86400`
-  );
-}
 
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
@@ -28,10 +25,10 @@ export default async function handler(req, res) {
   // "Tulus  Hati" dan "tulus hati" dianggap pencarian yang sama.
   const query = raw.trim().toLowerCase().replace(/\s+/g, ' ');
 
-  const cacheKey = `search:${query}`;
+  const cacheKey = `search:v2:${query}`;
   const cached = getCached(cacheKey);
   if (cached) {
-    setCdnCache(res);
+    setCdnCache(res, CACHE_SECONDS);
     return res.status(200).json(cached);
   }
 
@@ -42,10 +39,11 @@ export default async function handler(req, res) {
   try {
     const url = new URL('https://www.googleapis.com/youtube/v3/search');
     url.searchParams.set('part', 'snippet');
-    url.searchParams.set('q', `${query} music`);
+    url.searchParams.set('q', query);
     url.searchParams.set('type', 'video');
     url.searchParams.set('videoCategoryId', '10'); // Music category
     url.searchParams.set('videoEmbeddable', 'true');
+    url.searchParams.set('regionCode', 'ID');
     url.searchParams.set('maxResults', String(RESULT_LIMIT));
     url.searchParams.set('key', YOUTUBE_KEY);
 
@@ -64,40 +62,24 @@ export default async function handler(req, res) {
 
     let items = data.items || [];
 
-    // Urutkan dari yang paling banyak ditonton. videos.list hanya 1 unit kuota
-    // untuk semua hasil sekaligus (search sendiri 100 unit). Kalau gagal,
-    // urutan relevansi dari YouTube dipakai apa adanya.
-    const ids = items.map((item) => item.id?.videoId).filter(Boolean);
+    // Ambil statistik, durasi, dan tanggal rilis (1 unit kuota total)
+    // untuk memprioritaskan lagu resmi yang sedang trending/banyak diputar.
+    const ids = items.map(extractVideoId).filter(Boolean);
     if (ids.length > 0) {
       try {
-        const statsUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
-        statsUrl.searchParams.set('part', 'statistics');
-        statsUrl.searchParams.set('id', ids.join(','));
-        statsUrl.searchParams.set('key', YOUTUBE_KEY);
-
-        const statsResponse = await fetch(statsUrl.toString());
-        if (statsResponse.ok) {
-          const statsData = await statsResponse.json();
-          const views = new Map(
-            (statsData.items || []).map((video) => [
-              video.id,
-              Number(video.statistics?.viewCount) || 0,
-            ])
-          );
-          items = [...items].sort(
-            (a, b) =>
-              (views.get(b.id?.videoId) || 0) - (views.get(a.id?.videoId) || 0)
-          );
+        const detailsMap = await fetchVideoDetailsMap(ids, YOUTUBE_KEY);
+        if (detailsMap.size > 0) {
+          items = rankTrendingItems(items, detailsMap, { query });
         }
       } catch (_) {
-        // abaikan: tetap tampilkan hasil tanpa pengurutan populer
+        // abaikan: tetap tampilkan hasil relevansi YouTube
       }
     }
 
     const payload = { ...data, items };
 
     setCached(cacheKey, payload, CACHE_SECONDS);
-    setCdnCache(res);
+    setCdnCache(res, CACHE_SECONDS);
 
     return res.status(200).json(payload);
   } catch (err) {

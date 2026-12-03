@@ -1,75 +1,110 @@
 import { getCached, setCached } from './_cache.js';
+import {
+  MAX_HOME_SECONDS,
+  durationToSeconds,
+  extractVideoId,
+  fetchVideoDetailsMap,
+  isCleanMusicVideo,
+  rankTrendingItems,
+  setCdnCache,
+} from './_ranking.js';
 
 const YOUTUBE_KEY = process.env.YOUTUBE_API_KEY;
 
-// Beranda ala YT Music: rak ringkas (maks 10 lagu) berisi lagu pendek (1-4 menit).
-const MAX_ITEMS = 10;
-const MIN_SECONDS = 60;
-const MAX_SECONDS = 240;
-const POPULAR_DAYS = 30;
+const MAX_TRENDING_ITEMS = 20;
+const MAX_SECTION_ITEMS = 15;
+const CACHE_SECONDS = 2 * 60 * 60; // 2 jam
+const RECENT_DAYS = 180;
 
-const TRENDING_TITLE = '🔥 Lagi Ramai Sekarang';
+const TRENDING_ID_TITLE = '🔥 Trending Indonesia';
+const TRENDING_GLOBAL_TITLE = '🌍 Top Hits Global';
+const TOP_HITS_ID_TITLE = '🎧 Top Hits Indonesia';
 
 // `genre` dipakai aplikasi untuk mencocokkan rak dengan genre yang sering
 // diputar pengguna (id harus sama dengan id di listening_history.dart).
 const GENRE_SECTIONS = [
-  { genre: 'pop', title: '✨ Pop Indonesia', query: 'lagu pop indonesia' },
-  { genre: 'dangdut', title: '💃 Dangdut Koplo', query: 'dangdut koplo' },
-  { genre: 'indie', title: '🎸 Indie Indonesia', query: 'lagu indie indonesia' },
-  { genre: 'galau', title: '💔 Lagu Galau', query: 'lagu galau indonesia' },
+  { genre: 'pop', title: '✨ Pop Indonesia', query: 'lagu pop hits indonesia official' },
+  { genre: 'indie', title: '🎸 Indie Indonesia', query: 'lagu indie indonesia hits official' },
+  { genre: 'galau', title: '💔 Lagu Galau', query: 'lagu galau viral indonesia official' },
+  { genre: 'dangdut', title: '💃 Dangdut Koplo', query: 'dangdut koplo trending official' },
 ];
 
-// "PT3M45S" -> 225. Format lain (live "P0D", video > 24 jam) dianggap tidak valid.
-function durationToSeconds(iso = '') {
-  const m = iso.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
-  if (!m) return Infinity;
-  return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0);
+function deduplicateByTitle(items) {
+  const seen = new Set();
+  return items.filter((item) => {
+    const id = extractVideoId(item);
+    const title = (item?.snippet?.title || '')
+      .toLowerCase()
+      .replace(/\(.*?\)|\[.*?\]/g, '')
+      .trim();
+    const key = `${id ? '' : 't:'}${title || id}`;
+    if (!id || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-// Lagu yang benar-benar sedang populer di YouTube Indonesia (kategori Musik).
-// videos.list hanya memakan 1 unit kuota, jauh lebih murah dari search (100 unit).
-async function fetchTrending() {
+// Chart musik resmi YouTube per negara (hanya 1 unit kuota per panggilan).
+async function fetchTrendingByRegion(regionCode, maxItems) {
   const url = new URL('https://www.googleapis.com/youtube/v3/videos');
-  url.searchParams.set('part', 'snippet,contentDetails');
+  url.searchParams.set('part', 'snippet,contentDetails,statistics');
   url.searchParams.set('chart', 'mostPopular');
-  url.searchParams.set('regionCode', 'ID');
+  url.searchParams.set('regionCode', regionCode);
   url.searchParams.set('videoCategoryId', '10');
   url.searchParams.set('maxResults', '50');
   url.searchParams.set('key', YOUTUBE_KEY);
 
   const response = await fetch(url.toString());
+  if (!response.ok) return [];
   const data = await response.json();
 
-  return (data.items || [])
-    .filter((video) => {
-      const seconds = durationToSeconds(video.contentDetails?.duration);
-      return seconds >= MIN_SECONDS && seconds <= MAX_SECONDS;
-    })
-    .slice(0, MAX_ITEMS);
+  const filtered = (data.items || []).filter((video) => {
+    const seconds = durationToSeconds(video.contentDetails?.duration);
+    return isCleanMusicVideo(video, seconds, MAX_HOME_SECONDS);
+  });
+
+  const detailsMap = new Map(filtered.map((v) => [v.id, v]));
+  const ranked = rankTrendingItems(filtered, detailsMap);
+  return deduplicateByTitle(ranked).slice(0, maxItems);
 }
 
-// Lagu pendek (< 4 menit) paling banyak ditonton dalam 30 hari terakhir.
-async function searchPopular(query) {
+// Cari lagu hits/trending (menggunakan videos.list batch 1 unit untuk filter durasi & ranking).
+async function searchTrendingHits(query, maxItems = MAX_SECTION_ITEMS) {
   const publishedAfter = new Date(
-    Date.now() - POPULAR_DAYS * 24 * 60 * 60 * 1000
+    Date.now() - RECENT_DAYS * 24 * 60 * 60 * 1000
   ).toISOString();
 
   const url = new URL('https://www.googleapis.com/youtube/v3/search');
   url.searchParams.set('part', 'snippet');
-  url.searchParams.set('q', `${query} music`);
+  url.searchParams.set('q', query);
   url.searchParams.set('type', 'video');
   url.searchParams.set('videoCategoryId', '10');
   url.searchParams.set('videoEmbeddable', 'true');
-  url.searchParams.set('videoDuration', 'short');
-  url.searchParams.set('order', 'viewCount');
+  url.searchParams.set('order', 'relevance');
   url.searchParams.set('publishedAfter', publishedAfter);
   url.searchParams.set('regionCode', 'ID');
-  url.searchParams.set('maxResults', String(MAX_ITEMS));
+  url.searchParams.set('maxResults', '25');
   url.searchParams.set('key', YOUTUBE_KEY);
 
   const response = await fetch(url.toString());
+  if (!response.ok) return [];
   const data = await response.json();
-  return data.items || [];
+  const rawItems = data.items || [];
+
+  const ids = rawItems.map(extractVideoId).filter(Boolean);
+  const detailsMap = await fetchVideoDetailsMap(ids, YOUTUBE_KEY).catch(
+    () => new Map()
+  );
+
+  const filtered = rawItems.filter((item) => {
+    const details = detailsMap.get(extractVideoId(item));
+    if (!details) return true;
+    const seconds = durationToSeconds(details.contentDetails?.duration);
+    return isCleanMusicVideo(item, seconds, MAX_HOME_SECONDS);
+  });
+
+  const ranked = rankTrendingItems(filtered, detailsMap, { query });
+  return deduplicateByTitle(ranked).slice(0, maxItems);
 }
 
 export default async function handler(req, res) {
@@ -77,9 +112,10 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const cacheKey = 'home:sections';
+  const cacheKey = 'home:sections:v2';
   const cached = getCached(cacheKey);
   if (cached) {
+    setCdnCache(res, CACHE_SECONDS);
     return res.status(200).json(cached);
   }
 
@@ -88,21 +124,35 @@ export default async function handler(req, res) {
   }
 
   try {
-    const [trending, ...genreItems] = await Promise.all([
-      fetchTrending().catch(() => []),
-      ...GENRE_SECTIONS.map((section) =>
-        searchPopular(section.query).catch(() => [])
-      ),
-    ]);
+    const [trendingId, trendingGlobal, topHitsId, ...genreItems] =
+      await Promise.all([
+        fetchTrendingByRegion('ID', MAX_TRENDING_ITEMS).catch(() => []),
+        fetchTrendingByRegion('US', 15).catch(() => []),
+        searchTrendingHits(
+          'lagu hits indonesia terpopuler official audio',
+          MAX_TRENDING_ITEMS
+        ).catch(() => []),
+        ...GENRE_SECTIONS.map((section) =>
+          searchTrendingHits(section.query, MAX_SECTION_ITEMS).catch(() => [])
+        ),
+      ]);
 
-    // Cadangan kalau chart mostPopular kosong.
     const trendingItems =
-      trending.length > 0
-        ? trending
-        : await searchPopular('lagu trending indonesia').catch(() => []);
+      trendingId.length > 0
+        ? trendingId
+        : await searchTrendingHits(
+            'lagu trending indonesia terbaru official',
+            MAX_TRENDING_ITEMS
+          ).catch(() => []);
 
     const sections = [
-      { title: TRENDING_TITLE, items: trendingItems },
+      { title: TRENDING_ID_TITLE, items: trendingItems },
+      ...(topHitsId.length > 0
+        ? [{ title: TOP_HITS_ID_TITLE, items: topHitsId }]
+        : []),
+      ...(trendingGlobal.length > 0
+        ? [{ title: TRENDING_GLOBAL_TITLE, items: trendingGlobal }]
+        : []),
       ...GENRE_SECTIONS.map((section, i) => ({
         title: section.title,
         genre: section.genre,
@@ -112,9 +162,9 @@ export default async function handler(req, res) {
 
     const payload = { sections };
 
-    // Cache 1 jam, tapi jangan simpan hasil kosong (mis. kuota habis).
     if (sections.some((section) => section.items.length > 0)) {
-      setCached(cacheKey, payload, 3600);
+      setCached(cacheKey, payload, CACHE_SECONDS);
+      setCdnCache(res, CACHE_SECONDS);
     }
 
     return res.status(200).json(payload);
