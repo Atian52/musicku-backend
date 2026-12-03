@@ -5,6 +5,9 @@ export const MAX_SEARCH_SECONDS = 480;
 const NON_SONG_REGEX =
   /\b(full\s*album|nonstop|1\s*jam|1\s*hour|2\s*hours?|mashup|reaction|podcast|#?shorts?|karaoke|instrumental|tutorial|sped\s*up|slowed|reverb|cover)\b/i;
 
+const NON_MUSIC_NOISE_REGEX =
+  /\b(full\s*album|nonstop|1\s*jam|1\s*hour|2\s*hours?|reaction|podcast|#?shorts?|karaoke|tutorial)\b/i;
+
 const OFFICIAL_TITLE_REGEX =
   /\b(official\s*(?:music\s*)?(?:audio|video|lyric(?:s)?\s*video|mv|visualizer))\b/i;
 
@@ -30,12 +33,30 @@ export function extractVideoId(item) {
   return item.id?.videoId || '';
 }
 
-export function isCleanMusicVideo(item, seconds, maxSeconds = MAX_HOME_SECONDS) {
+export function isCleanMusicVideo(
+  item,
+  seconds,
+  maxSeconds = MAX_HOME_SECONDS,
+  { allowCoverRemix = false } = {}
+) {
   const title = item?.snippet?.title || '';
   if (!title) return false;
   if (seconds < MIN_SONG_SECONDS || seconds > maxSeconds) return false;
-  if (NON_SONG_REGEX.test(title)) return false;
+  const regex = allowCoverRemix ? NON_MUSIC_NOISE_REGEX : NON_SONG_REGEX;
+  if (regex.test(title)) return false;
   return true;
+}
+
+export function attachItemStatistics(items, detailsMap) {
+  return items.map((item) => {
+    const id = extractVideoId(item);
+    const details = detailsMap.get(id);
+    if (!details || item.statistics) return item;
+    return {
+      ...item,
+      ...(details.statistics ? { statistics: details.statistics } : {}),
+    };
+  });
 }
 
 export async function fetchVideoDetailsMap(ids, apiKey) {
@@ -59,7 +80,13 @@ export async function fetchVideoDetailsMap(ids, apiKey) {
   return map;
 }
 
-function scoreVideo(item, details, index, queryLower = '') {
+function scoreVideo(
+  item,
+  details,
+  index,
+  queryLower = '',
+  allowCoverRemix = false
+) {
   const snippet = details?.snippet || item?.snippet || {};
   const title = snippet.title || '';
   const channel = snippet.channelTitle || '';
@@ -108,8 +135,9 @@ function scoreVideo(item, details, index, queryLower = '') {
     }
   }
 
-  // Penalti untuk unggahan non-lagu kecuali dicari eksplisit oleh pengguna
-  const noiseMatch = title.match(NON_SONG_REGEX);
+  // Penalti untuk unggahan non-lagu kecuali dicari eksplisit atau di rak Cover & Remix
+  const activeNoiseRegex = allowCoverRemix ? NON_MUSIC_NOISE_REGEX : NON_SONG_REGEX;
+  const noiseMatch = title.match(activeNoiseRegex);
   if (noiseMatch) {
     const matchedTerm = noiseMatch[0].toLowerCase();
     if (!queryLower || !queryLower.includes(matchedTerm)) {
@@ -120,7 +148,11 @@ function scoreVideo(item, details, index, queryLower = '') {
   return score;
 }
 
-export function rankTrendingItems(items, detailsMap, { query = '' } = {}) {
+export function rankTrendingItems(
+  items,
+  detailsMap,
+  { query = '', allowCoverRemix = false } = {}
+) {
   const queryLower = query.trim().toLowerCase();
   const seenIds = new Set();
   const unique = [];
@@ -132,15 +164,17 @@ export function rankTrendingItems(items, detailsMap, { query = '' } = {}) {
     unique.push(item);
   }
 
-  return unique
+  const ranked = unique
     .map((item, index) => {
       const id = extractVideoId(item);
       const details = detailsMap.get(id);
       return {
         item,
-        score: scoreVideo(item, details, index, queryLower),
+        score: scoreVideo(item, details, index, queryLower, allowCoverRemix),
       };
     })
     .sort((a, b) => b.score - a.score)
     .map((entry) => entry.item);
+
+  return attachItemStatistics(ranked, detailsMap);
 }
